@@ -48,10 +48,15 @@ jobs:
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: TritonOBD 4N15 v1.0.0
+          tag_name: v1.1.0
+          name: TritonOBD 4N15 v1.1.0
           body: |
-            App Android OBD2 (ELM327 Bluetooth Clássico) otimizado para **Mitsubishi L200 Triton 2.4 Turbo Diesel 2019 (4N15) automática**.
+            App Android OBD2 otimizado para **Mitsubishi L200 Triton 2.4 Turbo Diesel 2019 (4N15) automática**.
+
+            Novidade v1.1.0:
+            - Modo **Autocom CDP+ / Delphi DS150E BT (Experimental, somente leitura)** baseado em `smooker/obd`.
+            - Fallback RFCOMM canal 3 e terminador `\r` nativos no Android.
+            - Bloqueio de segurança para comandos de escrita/relé.
 
             Baixe o arquivo **`app-release.apk`** abaixo e instale no Android (permitindo fontes desconhecidas).
           files: build/app/outputs/flutter-apk/app-release.apk

@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import '../models/telemetry.dart';
 import '../services/obd_controller.dart';
 import '../widgets/automotive_gauge.dart';
 
@@ -39,7 +40,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'CONEXÃO ELM327 (BLUETOOTH CLÁSSICO)',
+                'CONEXÃO SCANNER (BLUETOOTH CLÁSSICO)',
                 style: TextStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w700,
@@ -47,7 +48,68 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   color: AutomotiveColors.textMuted,
                 ),
               ),
-              const SizedBox(height: 6),
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: SegmentedButton<AdapterType>(
+                  segments: const [
+                    ButtonSegment(
+                      value: AdapterType.elm327,
+                      icon: Icon(Icons.memory, size: 16),
+                      label: Text('ELM327'),
+                    ),
+                    ButtonSegment(
+                      value: AdapterType.autocomCdp,
+                      icon: Icon(Icons.science_outlined, size: 16),
+                      label: Text('CDP+ / DS150E'),
+                    ),
+                  ],
+                  selected: {c.adapterType},
+                  onSelectionChanged: c.isConnected
+                      ? null
+                      : (selection) {
+                          final chosen = selection.first;
+                          c.setAdapterType(chosen);
+                          _cmdCtrl.text = chosen == AdapterType.autocomCdp
+                              ? '*203'
+                              : '2102';
+                        },
+                ),
+              ),
+              if (c.adapterType == AdapterType.autocomCdp) ...[
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: AutomotiveColors.accentAmber.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: AutomotiveColors.accentAmber.withValues(alpha: 0.6),
+                    ),
+                  ),
+                  child: const Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Icons.warning_amber_rounded,
+                        color: AutomotiveColors.accentAmber,
+                        size: 18,
+                      ),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Modo experimental somente leitura baseado em smooker/obd (protocolo *cmd). Comandos de escrita/relé são bloqueados por segurança.',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: AutomotiveColors.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
               Text(
                 c.statusMessage,
                 style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
@@ -223,9 +285,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                'TERMINAL RAW ELM327 / MODE 21',
-                style: TextStyle(
+              Text(
+                c.adapterType == AdapterType.autocomCdp
+                    ? 'TERMINAL RAW CDP+ / DS150E (*CMD)'
+                    : 'TERMINAL RAW ELM327 / MODE 21',
+                style: const TextStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w700,
                   letterSpacing: 0.9,
@@ -233,9 +297,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
               const SizedBox(height: 6),
-              const Text(
-                'Teste comandos diretos no dongle (ex: ATRV, ATSH 7E1, 2102, 2122, 0123).',
-                style: TextStyle(fontSize: 11.5, color: AutomotiveColors.textMuted),
+              Text(
+                c.adapterType == AdapterType.autocomCdp
+                    ? 'Teste comandos ASCII somente leitura (ex: *20A, *201, *203, *607, *608_21_02).'
+                    : 'Teste comandos diretos no dongle (ex: ATRV, ATSH 7E1, 2102, 2122, 0123).',
+                style: const TextStyle(fontSize: 11.5, color: AutomotiveColors.textMuted),
               ),
               const SizedBox(height: 10),
               Row(
@@ -246,7 +312,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       textCapitalization: TextCapitalization.characters,
                       style: const TextStyle(fontFamily: 'monospace', fontSize: 14),
                       decoration: InputDecoration(
-                        hintText: 'Ex: 2102',
+                        hintText: c.adapterType == AdapterType.autocomCdp
+                            ? 'Ex: *203'
+                            : 'Ex: 2102',
                         filled: true,
                         fillColor: AutomotiveColors.surfaceAlt,
                         border: OutlineInputBorder(
@@ -275,7 +343,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
               Wrap(
                 spacing: 6,
                 runSpacing: 6,
-                children: ['ATRV', 'ATSH 7E1', '2102', 'ATSH 7E0', '2122', 'ATSH 7DF']
+                children: (c.adapterType == AdapterType.autocomCdp
+                        ? [
+                            '*20A',
+                            '*201',
+                            '*200',
+                            '*203',
+                            '*607',
+                            '*608_21_02',
+                            '*608_21_03',
+                            '*608_18_00_FF_00',
+                          ]
+                        : ['ATRV', 'ATSH 7E1', '2102', 'ATSH 7E0', '2122', 'ATSH 7DF'])
                     .map((cmd) => ActionChip(
                           label: Text(cmd, style: const TextStyle(fontSize: 11, fontFamily: 'monospace')),
                           onPressed: () {

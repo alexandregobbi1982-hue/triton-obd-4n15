@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:triton_obd/data/triton_dtcs.dart';
 import 'package:triton_obd/models/telemetry.dart';
+import 'package:triton_obd/services/cdp_protocol.dart';
 import 'package:triton_obd/services/obd_parser.dart';
 
 void main() {
@@ -69,6 +70,36 @@ void main() {
         recentRatios: [19.5, 19.6, 19.6, 19.7, 19.6],
       );
       expect(locked, isTrue);
+    });
+  });
+
+  group('CdpProtocol (Autocom CDP+ / Delphi DS150E)', () {
+    test('parses voltage response *0 1362 -> 13.62V', () {
+      expect(CdpProtocol.parseVoltage('*0 1362\r'), closeTo(13.62, 0.001));
+    });
+
+    test('parses simple device info responses', () {
+      expect(CdpProtocol.parseSimpleValue('*CDP+\r'), 'CDP+');
+      expect(CdpProtocol.parseSimpleValue('*1622\r'), '1622');
+      expect(CdpProtocol.parseSimpleValue('*100251\r'), '100251');
+    });
+
+    test('parses *97 parameter read response (hex bytes)', () {
+      final parsed = CdpProtocol.parseParamResponse('*97 02 00 80 4C\r');
+      expect(parsed, isNotNull);
+      expect(parsed!.index, 0x02);
+      expect(parsed.bytes, [0x00, 0x80, 0x4C]);
+    });
+
+    test('parses *88 DTC count response', () {
+      expect(CdpProtocol.parseDtcCount('*88 0\r'), 0);
+      expect(CdpProtocol.parseDtcCount('*88 3\r'), 3);
+    });
+
+    test('blocks potentially unsafe write/relay commands', () {
+      expect(CdpProtocol.isPotentiallyUnsafeCommand('*608_10_01'), isTrue);
+      expect(CdpProtocol.isPotentiallyUnsafeCommand('*203'), isFalse);
+      expect(CdpProtocol.isPotentiallyUnsafeCommand('*608_21_02'), isFalse);
     });
   });
 }

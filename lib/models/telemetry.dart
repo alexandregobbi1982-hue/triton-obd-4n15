@@ -1,3 +1,8 @@
+enum AdapterType {
+  elm327,
+  autocomCdp,
+}
+
 enum ConnectionStateMode {
   disconnected,
   connecting,

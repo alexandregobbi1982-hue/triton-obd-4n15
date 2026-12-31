@@ -68,7 +68,8 @@ class MainActivity : FlutterActivity() {
                     "sendCommand" -> {
                         val cmd = call.argument<String>("command") ?: ""
                         val timeoutMs = call.argument<Int>("timeoutMs") ?: 2500
-                        sendCommand(cmd, timeoutMs, result)
+                        val terminator = call.argument<String>("terminator") ?: ">"
+                        sendCommand(cmd, timeoutMs, terminator, result)
                     }
                     "disconnect" -> {
                         ioExecutor.execute {
@@ -170,7 +171,12 @@ class MainActivity : FlutterActivity() {
                     upper.contains("KONNWEI") ||
                     upper.contains("CARISTA") ||
                     upper.contains("VGATE") ||
-                    upper.contains("SCAN")
+                    upper.contains("SCAN") ||
+                    upper.contains("CDP") ||
+                    upper.contains("DS150") ||
+                    upper.contains("AUTOCOM") ||
+                    upper.contains("DELPHI") ||
+                    upper.contains("VCI")
                 mapOf(
                     "name" to name,
                     "address" to device.address,
@@ -207,15 +213,27 @@ class MainActivity : FlutterActivity() {
                 try {
                     socket = device.createRfcommSocketToServiceRecord(SPP_UUID)
                     socket.connect()
-                } catch (firstErr: IOException) {
+                } catch (_: IOException) {
                     try {
                         socket?.close()
                     } catch (_: Exception) {
                     }
-                    // Fallback comum para clones ELM327 v1.5 / v2.1 no Android
-                    val fallbackMethod = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-                    socket = fallbackMethod.invoke(device, 1) as BluetoothSocket
-                    socket.connect()
+                    // Fallback para clones ELM327 (canal 1) e DS150E/CDP+ (canal 3)
+                    var connected = false
+                    for (channel in intArrayOf(1, 3)) {
+                        try {
+                            val fallbackMethod = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+                            val candidate = fallbackMethod.invoke(device, channel) as BluetoothSocket
+                            candidate.connect()
+                            socket = candidate
+                            connected = true
+                            break
+                        } catch (_: Exception) {
+                        }
+                    }
+                    if (!connected) {
+                        throw IOException("Não foi possível abrir socket SPP/RFCOMM (UUID/ch1/ch3)")
+                    }
                 }
 
                 btSocket = socket
@@ -225,18 +243,23 @@ class MainActivity : FlutterActivity() {
             } catch (e: Exception) {
                 closeSocket()
                 mainHandler.post {
-                    result.error("CONNECT_FAILED", e.message ?: "Falha ao conectar no ELM327", null)
+                    result.error("CONNECT_FAILED", e.message ?: "Falha ao conectar no adaptador", null)
                 }
             }
         }
     }
 
-    private fun sendCommand(cmd: String, timeoutMs: Int, result: MethodChannel.Result) {
+    private fun sendCommand(
+        cmd: String,
+        timeoutMs: Int,
+        terminator: String,
+        result: MethodChannel.Result,
+    ) {
         ioExecutor.execute {
             val out = outputStream
             val inp = inputStream
             if (btSocket?.isConnected != true || out == null || inp == null) {
-                mainHandler.post { result.error("NOT_CONNECTED", "ELM327 não conectado", null) }
+                mainHandler.post { result.error("NOT_CONNECTED", "Adaptador não conectado", null) }
                 return@execute
             }
             try {
@@ -259,7 +282,7 @@ class MainActivity : FlutterActivity() {
                         if (read > 0) {
                             val chunk = String(buf, 0, read, Charsets.US_ASCII)
                             sb.append(chunk)
-                            if (chunk.contains('>')) {
+                            if (terminator.isNotEmpty() && sb.contains(terminator)) {
                                 break
                             }
                         }

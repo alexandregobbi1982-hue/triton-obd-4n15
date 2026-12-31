@@ -3,14 +3,16 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import '../data/triton_dtcs.dart';
 import '../models/telemetry.dart';
+import 'cdp_protocol.dart';
 import 'elm_bridge.dart';
 import 'obd_parser.dart';
 
 class ObdController extends ChangeNotifier {
   final ElmBridge _bridge = ElmBridge();
 
+  AdapterType adapterType = AdapterType.elm327;
   ConnectionStateMode state = ConnectionStateMode.disconnected;
-  String statusMessage = 'Desconectado — toque para conectar ao ELM327';
+  String statusMessage = 'Desconectado — toque para conectar ao scanner';
   String adapterVersion = '—';
   String protocolInfo = '—';
   BtDevice? connectedDevice;
@@ -98,6 +100,19 @@ class ObdController extends ChangeNotifier {
     notifyListeners();
   }
 
+  String get _cmdTerminator => adapterType == AdapterType.autocomCdp ? '\r' : '>';
+
+  void setAdapterType(AdapterType type) {
+    if (adapterType == type) return;
+    adapterType = type;
+    if (state == ConnectionStateMode.disconnected) {
+      statusMessage = type == AdapterType.autocomCdp
+          ? 'Modo Autocom CDP+ / DS150E (experimental, somente leitura)'
+          : 'Modo ELM327 (Bluetooth Clássico SPP)';
+    }
+    notifyListeners();
+  }
+
   Future<void> connectToDevice(BtDevice device) async {
     await disconnect();
     connectedDevice = device;
@@ -108,22 +123,134 @@ class ObdController extends ChangeNotifier {
     try {
       await _bridge.connect(device.address);
       state = ConnectionStateMode.initializing;
-      statusMessage = 'Inicializando ELM327 para L200 Triton 4N15...';
+      statusMessage = adapterType == AdapterType.autocomCdp
+          ? 'Inicializando Autocom CDP+ / DS150E (somente leitura)...'
+          : 'Inicializando ELM327 para L200 Triton 4N15...';
       notifyListeners();
 
       await _bridge.setKeepScreenOn(keepScreenOn);
-      await _initializeElm327();
+      if (adapterType == AdapterType.autocomCdp) {
+        await _initializeCdp();
+      } else {
+        await _initializeElm327();
+      }
 
       state = ConnectionStateMode.connected;
       statusMessage = 'Conectado a ${device.name} ($protocolInfo)';
       notifyListeners();
 
-      _startRealPolling();
+      if (adapterType == AdapterType.autocomCdp) {
+        _startCdpPolling();
+      } else {
+        _startRealPolling();
+      }
     } catch (e) {
       state = ConnectionStateMode.error;
       statusMessage = 'Falha ao conectar: ${e.toString().replaceFirst("PlatformException(", "").replaceAll(")", "")}';
       notifyListeners();
     }
+  }
+
+  Future<void> _initializeCdp() async {
+    final nameRes = await _execLogged(CdpProtocol.cmdName, timeoutMs: 2000);
+    final fwRes = await _execLogged(CdpProtocol.cmdFirmware, timeoutMs: 2000);
+    await _execLogged(CdpProtocol.cmdSerial, timeoutMs: 2000);
+    final voltRes = await _execLogged(CdpProtocol.cmdVoltage, timeoutMs: 2000);
+
+    final devName = CdpProtocol.parseSimpleValue(nameRes) ?? 'CDP+/DS150E';
+    final fw = CdpProtocol.parseSimpleValue(fwRes) ?? '?';
+    adapterVersion = '$devName (FW $fw)';
+
+    final volt = CdpProtocol.parseVoltage(voltRes);
+    if (volt != null) {
+      _updateSnapshot(TelemetrySnapshot(timestamp: DateTime.now(), voltageV: volt));
+    }
+
+    // Sequência confirmada em smooker/obd (TEST_RUN.md): *607 obrigatório antes de *668
+    await _execLogged(CdpProtocol.cmdCloseSession, timeoutMs: 2000);
+    final canRes = await _execLogged(CdpProtocol.cmdCanConfigObd2, timeoutMs: 6000);
+    final partAscii = CdpProtocol.decodeAsciiBytesIfApplicable(canRes);
+    protocolInfo = partAscii.isNotEmpty ? 'CDP+ CAN 500k ($partAscii)' : 'CDP+ CAN 500k (7E0/7E8)';
+  }
+
+  Future<void> _startCdpPolling() async {
+    if (_polling) return;
+    _polling = true;
+    _stopRequested = false;
+
+    while (!_stopRequested && state == ConnectionStateMode.connected) {
+      try {
+        _cycleCount++;
+        final voltRes = await _bridge.sendCommand(
+          CdpProtocol.cmdVoltage,
+          timeoutMs: 1200,
+          terminator: '\r',
+        );
+        final voltage = CdpProtocol.parseVoltage(voltRes) ?? snapshot.voltageV;
+
+        double? coolant = snapshot.coolantC;
+        double? intake = snapshot.intakeTempC;
+        double? rpm = snapshot.rpm;
+        double? throttle = snapshot.throttlePct;
+
+        // Índices observados no Mitsubishi 4N13 em smooker/obd (TEST_RUN.md)
+        final p02Res = await _bridge.sendCommand(
+          CdpProtocol.cmdReadParam(0x02),
+          timeoutMs: 1500,
+          terminator: '\r',
+        );
+        final p02 = CdpProtocol.parseParamResponse(p02Res);
+        if (p02 != null && p02.bytes.length >= 3) {
+          coolant = p02.bytes[1] - 40.0;
+          intake = p02.bytes[2] - 40.0;
+        }
+
+        final p03Res = await _bridge.sendCommand(
+          CdpProtocol.cmdReadParam(0x03),
+          timeoutMs: 1500,
+          terminator: '\r',
+        );
+        final p03 = CdpProtocol.parseParamResponse(p03Res);
+        if (p03 != null && p03.bytes.length >= 2) {
+          rpm = ((p03.bytes[0] * 256) + p03.bytes[1]).toDouble();
+        }
+
+        if (_cycleCount % 2 == 0) {
+          final p04Res = await _bridge.sendCommand(
+            CdpProtocol.cmdReadParam(0x04),
+            timeoutMs: 1500,
+            terminator: '\r',
+          );
+          final p04 = CdpProtocol.parseParamResponse(p04Res);
+          if (p04 != null && p04.bytes.length >= 3) {
+            throttle = p04.bytes[2].toDouble().clamp(0, 100);
+          }
+        }
+
+        _updateSnapshot(
+          TelemetrySnapshot(
+            timestamp: DateTime.now(),
+            rpm: rpm,
+            coolantC: coolant,
+            intakeTempC: intake,
+            voltageV: voltage,
+            throttlePct: throttle,
+            atfSource: '—',
+            gearLabel: '—',
+            gearSource: '—',
+          ),
+        );
+      } catch (e) {
+        statusMessage = 'Perda de conexão com CDP+/DS150E: $e';
+        state = ConnectionStateMode.error;
+        notifyListeners();
+        break;
+      }
+
+      await Future.delayed(const Duration(milliseconds: 350));
+    }
+
+    _polling = false;
   }
 
   Future<void> _initializeElm327() async {
@@ -156,8 +283,18 @@ class ObdController extends ChangeNotifier {
 
   Future<String> _execLogged(String cmd, {int timeoutMs = 1500}) async {
     try {
-      final res = await _bridge.sendCommand(cmd, timeoutMs: timeoutMs);
-      _appendTerminal(cmd, ObdParser.normalize(res), isError: ObdParser.isErrorResponse(res));
+      final res = await _bridge.sendCommand(
+        cmd,
+        timeoutMs: timeoutMs,
+        terminator: _cmdTerminator,
+      );
+      final normalized = adapterType == AdapterType.autocomCdp
+          ? CdpProtocol.normalize(res)
+          : ObdParser.normalize(res);
+      final isErr = adapterType == AdapterType.autocomCdp
+          ? CdpProtocol.isEmptyOrError(res)
+          : ObdParser.isErrorResponse(res);
+      _appendTerminal(cmd, normalized, isError: isErr);
       return res;
     } catch (e) {
       _appendTerminal(cmd, e.toString(), isError: true);
@@ -531,6 +668,23 @@ class ObdController extends ChangeNotifier {
           TritonDtcDatabase.lookup('P0741'),
         ];
         dtcStatusMessage = '3 código(s) simulados carregados para demonstração.';
+      } else if (adapterType == AdapterType.autocomCdp) {
+        final wasPolling = _polling;
+        _stopRequested = true;
+        await Future.delayed(const Duration(milliseconds: 220));
+
+        final res = await _execLogged(CdpProtocol.cmdReadDtcs, timeoutMs: 3500);
+        final count = CdpProtocol.parseDtcCount(res);
+        dtcs = [];
+        dtcStatusMessage = count == null
+            ? 'Resposta bruta CDP+: ${CdpProtocol.normalize(res)} (veja no Terminal Raw).'
+            : (count == 0
+                ? 'ECU respondeu *88 0 — nenhuma falha ativa.'
+                : 'ECU reportou $count código(s) ativo(s): ${CdpProtocol.normalize(res)}');
+
+        if (wasPolling && state == ConnectionStateMode.connected) {
+          _startCdpPolling();
+        }
       } else {
         final wasPolling = _polling;
         _stopRequested = true;
@@ -567,6 +721,12 @@ class ObdController extends ChangeNotifier {
 
   Future<bool> clearDtcs() async {
     if (!isConnected) return false;
+    if (adapterType == AdapterType.autocomCdp && !isSimulating) {
+      dtcStatusMessage =
+          'Apagar falhas está desabilitado no modo CDP+/DS150E experimental (somente leitura por segurança).';
+      notifyListeners();
+      return false;
+    }
     isClearingDtcs = true;
     dtcStatusMessage = 'Apagando códigos de falha (Mode 04)...';
     notifyListeners();
@@ -650,24 +810,49 @@ class ObdController extends ChangeNotifier {
   Future<void> sendManualCommand(String rawCmd) async {
     final cmd = rawCmd.trim().toUpperCase();
     if (cmd.isEmpty) return;
+
+    if (adapterType == AdapterType.autocomCdp &&
+        CdpProtocol.isPotentiallyUnsafeCommand(cmd)) {
+      _appendTerminal(
+        cmd,
+        'BLOQUEADO: comando de escrita/relé não permitido no modo seguro.',
+        isError: true,
+      );
+      notifyListeners();
+      return;
+    }
+
     isSendingManual = true;
     notifyListeners();
 
     try {
       if (isSimulating) {
-        final mock = cmd == 'ATRV'
-            ? '13.9V'
-            : (cmd == '2102' ? '61 02 7E 14 00 00' : 'OK (SIMULADO)');
+        final mock = adapterType == AdapterType.autocomCdp
+            ? switch (cmd) {
+                '*20A' => '*CDP+ (SIMULADO)',
+                '*201' => '*1622 (SIMULADO)',
+                '*200' => '*100251 (SIMULADO)',
+                '*203' => '*0 1385 (SIMULADO)',
+                '*607' => '*0 (SESSÃO FECHADA)',
+                _ => '*97 02 00 80 4C 00 (SIMULADO)',
+              }
+            : (cmd == 'ATRV'
+                ? '13.9V'
+                : (cmd == '2102' ? '61 02 7E 14 00 00' : 'OK (SIMULADO)'));
         _appendTerminal(cmd, mock);
       } else if (state == ConnectionStateMode.connected) {
         _stopRequested = true;
         await Future.delayed(const Duration(milliseconds: 220));
         await _execLogged(cmd, timeoutMs: 2500);
         if (state == ConnectionStateMode.connected) {
-          _startRealPolling();
+          if (adapterType == AdapterType.autocomCdp) {
+            _startCdpPolling();
+          } else {
+            _startRealPolling();
+          }
         }
       } else {
-        _appendTerminal(cmd, 'ELM327 não conectado.', isError: true);
+        _appendTerminal(cmd, 'Adaptador não conectado.', isError: true);
       }
     } catch (e) {
       _appendTerminal(cmd, e.toString(), isError: true);
@@ -681,6 +866,16 @@ class ObdController extends ChangeNotifier {
     _stopRequested = true;
     _simTimer?.cancel();
     _simTimer = null;
+    if (adapterType == AdapterType.autocomCdp &&
+        state == ConnectionStateMode.connected) {
+      try {
+        await _bridge.sendCommand(
+          CdpProtocol.cmdCloseSession,
+          timeoutMs: 800,
+          terminator: '\r',
+        );
+      } catch (_) {}
+    }
     await _bridge.disconnect();
     state = ConnectionStateMode.disconnected;
     activeAlerts = [];

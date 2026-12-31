@@ -29,10 +29,15 @@ class ElmBridge {
     await _channel.invokeMethod<bool>('connect', {'address': address});
   }
 
-  Future<String> sendCommand(String command, {int timeoutMs = 2500}) async {
+  Future<String> sendCommand(
+    String command, {
+    int timeoutMs = 2500,
+    String terminator = '>',
+  }) async {
     final res = await _channel.invokeMethod<String>('sendCommand', {
       'command': command,
       'timeoutMs': timeoutMs,
+      'terminator': terminator,
     });
     return res ?? '';
   }
